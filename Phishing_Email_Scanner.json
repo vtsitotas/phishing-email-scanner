@@ -1,0 +1,170 @@
+{
+  "name": "Phishing Email Scanner",
+  "nodes": [
+    {
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyMinute"
+            }
+          ]
+        },
+        "simple": false,
+        "filters": {},
+        "options": {}
+      },
+      "name": "Gmail Trigger",
+      "type": "n8n-nodes-base.gmailTrigger",
+      "typeVersion": 1,
+      "position": [-2416, 576],
+      "id": "ea0b0ac5-51be-432e-b4c4-543f8265d557"
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $input.first().json;\n\nif (item.labelIds?.includes('SENT')) return [];\n\nconst emailSubject = item.subject ?? 'No Subject';\nconst emailDate = item.date ?? 'Unknown';\n\nconst fromVal = item.from;\nlet emailFrom = 'Unknown';\nif (typeof fromVal === 'string') {\n  emailFrom = fromVal;\n} else if (fromVal?.value?.[0]) {\n  const name = fromVal.value[0].name ?? '';\n  const address = fromVal.value[0].address ?? '';\n  emailFrom = name ? `${name} <${address}>` : address;\n} else if (fromVal?.text) {\n  emailFrom = fromVal.text;\n}\n\nconst body = item.text ?? item.html ?? item.snippet ?? '';\nconst urlRegex = /https?:\\/\\/[^\\s\\n\\r<>\"]+/gi;\nconst urls = [...new Set(body.match(urlRegex) ?? [])];\n\nconst filtered = urls\n  .map(url => url.replace(/[.,;!?)]+$/, ''))\n  .filter(url =>\n    !url.includes('gmail.com') &&\n    !url.includes('google.com') &&\n    !url.includes('gstatic.com')\n  );\n\nif (!filtered.length) return [];\n\nconst suspiciousKeywords = ['login','verify','account','secure','update','confirm','password','banking','invoice','payment'];\n\nreturn filtered.map(url => {\n  const lowerUrl = url.toLowerCase();\n  const suspicionHits = suspiciousKeywords.filter(k => lowerUrl.includes(k));\n  const isIpUrl = /https?:\\/\\/\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}/.test(url);\n\n  return {\n    json: {\n      url,\n      emailFrom,\n      emailSubject,\n      emailDate,\n      defanged: url\n        .replace(/^https:\\/\\//i, 'hxxps://')\n        .replace(/^http:\\/\\//i, 'hxxp://'),\n      suspicionReasons: [\n        ...suspicionHits.map(k => `Keyword: \"${k}\"`),\n        ...(isIpUrl ? ['Direct IP address'] : []),\n      ]\n    }\n  };\n});"
+      },
+      "name": "Extract URLs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-2192, 576],
+      "id": "9adc6e68-dceb-4f2e-95bb-a9188b618680"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://www.virustotal.com/api/v3/urls",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-apikey",
+              "value": "YOUR_VT_API_KEY"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "url",
+              "value": "={{ $json.url }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "name": "VT - Submit URL",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [-1968, 576],
+      "id": "b7fd4040-be3c-44f9-8250-6384c7f07847"
+    },
+    {
+      "parameters": {
+        "unit": "seconds",
+        "value": 15
+      },
+      "name": "Wait",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1,
+      "position": [-1744, 576],
+      "id": "3fca73be-f727-42a1-9c35-64310fa657e8",
+      "webhookId": "db6be873-2568-4d43-a9d5-ae628ae5d83f"
+    },
+    {
+      "parameters": {
+        "jsCode": "const url = $('Extract URLs').first().json.url;\n\nif (!url) {\n  throw new Error('URL is undefined - check Extract URLs node output');\n}\n\nconst encoded = Buffer.from(url)\n  .toString('base64')\n  .replace(/=/g, '')\n  .replace(/\\+/g, '-')\n  .replace(/\\//g, '_');\n\nreturn [{ \n  json: { \n    url,\n    vtId: encoded,\n    defanged: $('Extract URLs').first().json.defanged,\n    emailFrom: $('Extract URLs').first().json.emailFrom,\n    emailSubject: $('Extract URLs').first().json.emailSubject,\n    emailDate: $('Extract URLs').first().json.emailDate,\n  } \n}];"
+      },
+      "name": "Build VT ID",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-1520, 576],
+      "id": "a423a104-a2b3-400c-8be0-9585d929d3fd"
+    },
+    {
+      "parameters": {
+        "url": "=https://www.virustotal.com/api/v3/urls/{{ $json.vtId }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-apikey",
+              "value": "YOUR_VT_API_KEY"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "name": "VT - Get Report",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [-1296, 576],
+      "id": "0a60f829-15da-4f79-8081-c6531d154400"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "number": [
+            {
+              "value1": "={{ $json.data.attributes.last_analysis_stats.malicious }}",
+              "operation": "larger",
+              "value2": 0
+            }
+          ]
+        }
+      },
+      "name": "If - Malicious?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [-1072, 576],
+      "id": "4fc844d5-2d41-4504-82c5-66eedcb5d643"
+    },
+    {
+      "parameters": {
+        "sendTo": "YOUR_ALERT_EMAIL@gmail.com",
+        "subject": "=🚨 Malicious Link Detected in Email from {{ $json.emailFrom }}",
+        "message": "=<h2 style='color:red'>⚠️ Malicious Link Detected</h2>\n<table border='1' cellpadding='8' cellspacing='0'>\n  <tr><td><b>Malicious URL</b></td><td><code>{{ $('Extract URLs').first().json.defanged }}</code></td></tr>\n  <tr><td><b>Email From</b></td><td>{{ $('Extract URLs').first().json.emailFrom }}</td></tr>\n  <tr><td><b>Email Subject</b></td><td>{{ $('Extract URLs').first().json.emailSubject }}</td></tr>\n  <tr><td><b>Email Date</b></td><td>{{ $('Extract URLs').first().json.emailDate }}</td></tr>\n  <tr><td><b>Engines Flagged</b></td><td>{{ $json.data.attributes.last_analysis_stats.malicious }} / {{ Object.values($json.data.attributes.last_analysis_stats).reduce((a,b)=>a+b,0) }}</td></tr>\n  <tr><td><b>Suspicion Reasons</b></td><td>{{ $('Extract URLs').first().json.suspicionReasons.join(', ') || 'None' }}</td></tr>\n</table>\n<br>\n<p><b>Do not click this link.</b> Delete the email immediately.</p>",
+        "options": {}
+      },
+      "name": "Gmail - Send Alert",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2,
+      "position": [-832, 576],
+      "id": "c9f7a7bb-911d-4c88-b78e-64d8bd710b36"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Gmail Trigger": {
+      "main": [[{ "node": "Extract URLs", "type": "main", "index": 0 }]]
+    },
+    "Extract URLs": {
+      "main": [[{ "node": "VT - Submit URL", "type": "main", "index": 0 }]]
+    },
+    "VT - Submit URL": {
+      "main": [[{ "node": "Wait", "type": "main", "index": 0 }]]
+    },
+    "Wait": {
+      "main": [[{ "node": "Build VT ID", "type": "main", "index": 0 }]]
+    },
+    "Build VT ID": {
+      "main": [[{ "node": "VT - Get Report", "type": "main", "index": 0 }]]
+    },
+    "VT - Get Report": {
+      "main": [[{ "node": "If - Malicious?", "type": "main", "index": 0 }]]
+    },
+    "If - Malicious?": {
+      "main": [
+        [{ "node": "Gmail - Send Alert", "type": "main", "index": 0 }],
+        []
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "tags": []
+}
