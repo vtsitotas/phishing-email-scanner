@@ -1,0 +1,40 @@
+# ============================================================
+# Phishing Email Scanner - Configuration
+# ============================================================
+# Copy this file to config.yaml and fill in your credentials.
+# NEVER commit config.yaml to Git.
+# ============================================================
+
+email:
+  imap_host: imap.gmail.com
+  imap_port: 993
+  username: your_email@gmail.com
+  # Use a Gmail App Password, not your account password.
+  # Generate one at: https://myaccount.google.com/apppasswords
+  password: your_app_password_here
+  poll_interval: 60   # seconds between inbox checks
+
+virustotal:
+  # Free API key from https://www.virustotal.com/gui/join-us
+  api_key: YOUR_VT_API_KEY_HERE
+  timeout: 30         # seconds per API request
+
+alerts:
+  # Emails with risk score below this threshold won't generate reports/alerts
+  min_score: 20
+
+  email:
+    enabled: true
+    smtp_host: smtp.gmail.com
+    smtp_port: 465
+    sender: your_email@gmail.com
+    password: your_app_password_here
+    recipient: security-alerts@yourdomain.com
+
+  webhook:
+    enabled: false
+    # Slack incoming webhook URL:
+    #   https://api.slack.com/messaging/webhooks
+    # Discord webhook URL:
+    #   Server Settings > Integrations > Webhooks
+    url: https://hooks.slack.com/services/YOUR/WEBHOOK/URL

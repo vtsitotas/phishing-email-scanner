@@ -1,14 +1,10 @@
 {
-  "name": "Phishing Email Scanner",
+  "name": "Phishing Email Scanner (Enhanced)",
   "nodes": [
     {
       "parameters": {
         "pollTimes": {
-          "item": [
-            {
-              "mode": "everyMinute"
-            }
-          ]
+          "item": [{ "mode": "everyMinute" }]
         },
         "simple": false,
         "filters": {},
@@ -17,18 +13,53 @@
       "name": "Gmail Trigger",
       "type": "n8n-nodes-base.gmailTrigger",
       "typeVersion": 1,
-      "position": [-2416, 576],
+      "position": [-2800, 576],
       "id": "ea0b0ac5-51be-432e-b4c4-543f8265d557"
     },
     {
       "parameters": {
-        "jsCode": "const item = $input.first().json;\n\nif (item.labelIds?.includes('SENT')) return [];\n\nconst emailSubject = item.subject ?? 'No Subject';\nconst emailDate = item.date ?? 'Unknown';\n\nconst fromVal = item.from;\nlet emailFrom = 'Unknown';\nif (typeof fromVal === 'string') {\n  emailFrom = fromVal;\n} else if (fromVal?.value?.[0]) {\n  const name = fromVal.value[0].name ?? '';\n  const address = fromVal.value[0].address ?? '';\n  emailFrom = name ? `${name} <${address}>` : address;\n} else if (fromVal?.text) {\n  emailFrom = fromVal.text;\n}\n\nconst body = item.text ?? item.html ?? item.snippet ?? '';\nconst urlRegex = /https?:\\/\\/[^\\s\\n\\r<>\"]+/gi;\nconst urls = [...new Set(body.match(urlRegex) ?? [])];\n\nconst filtered = urls\n  .map(url => url.replace(/[.,;!?)]+$/, ''))\n  .filter(url =>\n    !url.includes('gmail.com') &&\n    !url.includes('google.com') &&\n    !url.includes('gstatic.com')\n  );\n\nif (!filtered.length) return [];\n\nconst suspiciousKeywords = ['login','verify','account','secure','update','confirm','password','banking','invoice','payment'];\n\nreturn filtered.map(url => {\n  const lowerUrl = url.toLowerCase();\n  const suspicionHits = suspiciousKeywords.filter(k => lowerUrl.includes(k));\n  const isIpUrl = /https?:\\/\\/\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}/.test(url);\n\n  return {\n    json: {\n      url,\n      emailFrom,\n      emailSubject,\n      emailDate,\n      defanged: url\n        .replace(/^https:\\/\\//i, 'hxxps://')\n        .replace(/^http:\\/\\//i, 'hxxp://'),\n      suspicionReasons: [\n        ...suspicionHits.map(k => `Keyword: \"${k}\"`),\n        ...(isIpUrl ? ['Direct IP address'] : []),\n      ]\n    }\n  };\n});"
+        "jsCode": "// ── Extract & Enrich URLs ──────────────────────────────────────────\n// Parses URLs from the email body, filters safe domains,\n// and flags suspicious patterns for downstream scoring.\n\nconst item = $input.first().json;\n\nif (item.labelIds?.includes('SENT')) return [];\n\nconst emailSubject = item.subject ?? 'No Subject';\nconst emailDate    = item.date    ?? 'Unknown';\nconst headers      = item.headers ?? {};\nconst rawHeaders   = item.headerLines ?? [];\n\nconst fromVal = item.from;\nlet emailFrom = 'Unknown';\nif (typeof fromVal === 'string') {\n  emailFrom = fromVal;\n} else if (fromVal?.value?.[0]) {\n  const name    = fromVal.value[0].name    ?? '';\n  const address = fromVal.value[0].address ?? '';\n  emailFrom = name ? `${name} <${address}>` : address;\n} else if (fromVal?.text) {\n  emailFrom = fromVal.text;\n}\n\n// Build a flat headers map from headerLines\nconst headerMap = {};\nfor (const h of rawHeaders) {\n  headerMap[h.key.toLowerCase()] = h.line;\n}\n\n// ── URL extraction ────────────────────────────────────────────────\nconst body = item.text ?? item.html ?? item.snippet ?? '';\nconst urlRegex = /https?:\\/\\/[^\\s\\n\\r<>\"']+/gi;\nconst rawUrls  = [...new Set(body.match(urlRegex) ?? [])];\n\nconst SAFE_DOMAINS = new Set([\n  'gmail.com','google.com','gstatic.com','googleusercontent.com',\n  'microsoft.com','office.com','live.com','outlook.com',\n  'apple.com','icloud.com','amazon.com','aws.amazon.com',\n  'github.com','github.io','stackoverflow.com','linkedin.com',\n  'twitter.com','x.com','facebook.com','instagram.com',\n  'youtube.com','wikipedia.org'\n]);\n\nconst URL_SHORTENERS = new Set([\n  'bit.ly','tinyurl.com','goo.gl','t.co','ow.ly','is.gd',\n  'buff.ly','adf.ly','short.link','rb.gy','cutt.ly','tiny.cc',\n  'shorturl.at','snip.ly','bl.ink','rebrand.ly'\n]);\n\nconst SUSPICIOUS_TLDS = new Set([\n  '.tk','.ml','.ga','.cf','.gq','.xyz','.top','.pw','.cc','.su'\n]);\n\nconst SUSPICIOUS_KEYWORDS = [\n  'login','verify','account','secure','update','confirm','password',\n  'banking','invoice','payment','suspend','unlock','validate','urgent',\n  'credential','signin','sign-in','webmail','helpdesk','support'\n];\n\nconst KNOWN_BRANDS = [\n  'google','microsoft','apple','amazon','paypal','facebook',\n  'instagram','twitter','netflix','dropbox','linkedin','bank',\n  'chase','wellsfargo','citibank','barclays','hsbc','dhl','fedex','ups'\n];\n\nfunction extractDomain(url) {\n  try { return new URL(url).hostname.replace(/^www\\./, ''); }\n  catch { return ''; }\n}\n\nfunction isSafe(url) {\n  const domain = extractDomain(url);\n  return [...SAFE_DOMAINS].some(s => domain === s || domain.endsWith('.' + s));\n}\n\n// ── Header auth parsing ───────────────────────────────────────────\nconst authResults = headerMap['authentication-results'] ?? '';\n\nfunction parseAuthResult(header, check) {\n  const m = header.match(new RegExp(`\\\\b${check}=(\\\\w+)`, 'i'));\n  return m ? m[1].toLowerCase() : 'not-found';\n}\n\nconst spfResult   = parseAuthResult(authResults, 'spf');\nconst dkimResult  = parseAuthResult(authResults, 'dkim');\nconst dmarcResult = parseAuthResult(authResults, 'dmarc');\n\n// Reply-To mismatch\nconst replyTo = headerMap['reply-to'] ?? '';\nconst fromDomainMatch  = emailFrom.match(/@([\\w.-]+)/);\nconst replyDomainMatch = replyTo.match(/@([\\w.-]+)/);\nconst replyToMismatch  = !!(fromDomainMatch && replyDomainMatch &&\n  fromDomainMatch[1].toLowerCase() !== replyDomainMatch[1].toLowerCase());\n\n// Display name spoofing\nconst displayNameMatch = emailFrom.match(/^(.+?)\\s*</);\nconst emailDomainMatch = emailFrom.match(/<[^>]*@([^>]+)>/);\nlet displayNameSpoofing = false;\nif (displayNameMatch && emailDomainMatch) {\n  const displayLower = displayNameMatch[1].toLowerCase();\n  const domainLower  = emailDomainMatch[1].toLowerCase();\n  displayNameSpoofing = KNOWN_BRANDS.some(b => displayLower.includes(b) && !domainLower.includes(b));\n}\n\n// ── Build URL results ─────────────────────────────────────────────\nconst filtered = rawUrls\n  .map(u => u.replace(/[.,;!?)\"']+$/, ''))\n  .filter(u => !isSafe(u));\n\nif (!filtered.length) return [];\n\nreturn filtered.map(url => {\n  const lower   = url.toLowerCase();\n  const domain  = extractDomain(url);\n  const reasons = [];\n\n  const isIp        = /^\\d{1,3}(\\.\\d{1,3}){3}(:\\d+)?$/.test(domain);\n  const isShortener = [...URL_SHORTENERS].some(s => domain === s || domain.endsWith('.' + s));\n  const suspTLD     = [...SUSPICIOUS_TLDS].find(t => domain.endsWith(t));\n  const subdomains  = domain.split('.').length > 4;\n  const isPunycode  = domain.includes('xn--');\n  const keywords    = SUSPICIOUS_KEYWORDS.filter(k => lower.includes(k));\n\n  if (isIp)        reasons.push('IP address as URL host');\n  if (isShortener) reasons.push('URL shortener detected');\n  if (suspTLD)     reasons.push(`Suspicious TLD: ${suspTLD}`);\n  if (subdomains)  reasons.push('Excessive subdomains');\n  if (isPunycode)  reasons.push('Punycode/IDN homograph domain');\n  if (url.length > 200) reasons.push('Unusually long URL');\n  reasons.push(...keywords.map(k => `Phishing keyword: \"${k}\"`));\n\n  return {\n    json: {\n      url,\n      domain,\n      isShortener,\n      defanged: url.replace(/^https/i,'hxxps').replace(/^http/i,'hxxp').replace(/\\./g,'[.]'),\n      emailFrom,\n      emailSubject,\n      emailDate,\n      urlIndicators: reasons,\n      headerAuth: {\n        spf:   spfResult,\n        dkim:  dkimResult,\n        dmarc: dmarcResult,\n        spfPass:   spfResult   === 'pass',\n        dkimPass:  dkimResult  === 'pass',\n        dmarcPass: dmarcResult === 'pass',\n        replyToMismatch:     replyToMismatch,\n        displayNameSpoofing: displayNameSpoofing\n      }\n    }\n  };\n});"
       },
-      "name": "Extract URLs",
+      "name": "Extract & Enrich URLs",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [-2192, 576],
+      "position": [-2560, 576],
       "id": "9adc6e68-dceb-4f2e-95bb-a9188b618680"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ── Expand Short URLs ──────────────────────────────────────────────\n// If the URL is a known shortener, follow the redirect to get\n// the real destination. Otherwise pass the URL through unchanged.\n// NOTE: n8n's HTTP Request node is used for real expansion;\n//       this node adds a flag so the next step can branch.\n\nconst item = $input.first().json;\n\nreturn [{\n  json: {\n    ...item,\n    urlToScan: item.url,   // will be overwritten if expansion succeeds\n    expansionNeeded: item.isShortener === true\n  }\n}];"
+      },
+      "name": "Prepare Expansion",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-2320, 576],
+      "id": "a1b2c3d4-0001-0001-0001-000000000001"
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.url }}",
+        "options": {
+          "redirect": { "redirect": { "followRedirects": true, "maxRedirects": 10 } },
+          "response": { "response": { "responseFormat": "text", "fullResponse": true } },
+          "timeout": 8000
+        }
+      },
+      "name": "Expand Short URL",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [-2080, 480],
+      "id": "a1b2c3d4-0002-0002-0002-000000000002"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Merge expanded URL back, or fall back to original if expansion failed/not needed\nconst prep = $('Prepare Expansion').first().json;\nlet finalUrl = prep.url;\n\ntry {\n  const expanded = $input.first().json;\n  if (expanded?.headers?.['content-type'] || expanded?.statusCode) {\n    // HTTP response available — use the final URL from the response\n    finalUrl = expanded.url ?? prep.url;\n  }\n} catch { /* expansion node failed — keep original */ }\n\nreturn [{ json: { ...prep, urlToScan: finalUrl, wasExpanded: finalUrl !== prep.url } }];"
+      },
+      "name": "Merge Expanded URL",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-1840, 576],
+      "id": "a1b2c3d4-0003-0003-0003-000000000003"
     },
     {
       "parameters": {
@@ -36,51 +67,38 @@
         "url": "https://www.virustotal.com/api/v3/urls",
         "sendHeaders": true,
         "headerParameters": {
-          "parameters": [
-            {
-              "name": "x-apikey",
-              "value": "YOUR_VT_API_KEY"
-            }
-          ]
+          "parameters": [{ "name": "x-apikey", "value": "YOUR_VT_API_KEY" }]
         },
         "sendBody": true,
         "contentType": "form-urlencoded",
         "bodyParameters": {
-          "parameters": [
-            {
-              "name": "url",
-              "value": "={{ $json.url }}"
-            }
-          ]
+          "parameters": [{ "name": "url", "value": "={{ $json.urlToScan }}" }]
         },
         "options": {}
       },
       "name": "VT - Submit URL",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4,
-      "position": [-1968, 576],
+      "position": [-1600, 576],
       "id": "b7fd4040-be3c-44f9-8250-6384c7f07847"
     },
     {
-      "parameters": {
-        "unit": "seconds",
-        "value": 15
-      },
-      "name": "Wait",
+      "parameters": { "unit": "seconds", "value": 20 },
+      "name": "Wait 20s",
       "type": "n8n-nodes-base.wait",
       "typeVersion": 1,
-      "position": [-1744, 576],
+      "position": [-1360, 576],
       "id": "3fca73be-f727-42a1-9c35-64310fa657e8",
       "webhookId": "db6be873-2568-4d43-a9d5-ae628ae5d83f"
     },
     {
       "parameters": {
-        "jsCode": "const url = $('Extract URLs').first().json.url;\n\nif (!url) {\n  throw new Error('URL is undefined - check Extract URLs node output');\n}\n\nconst encoded = Buffer.from(url)\n  .toString('base64')\n  .replace(/=/g, '')\n  .replace(/\\+/g, '-')\n  .replace(/\\//g, '_');\n\nreturn [{ \n  json: { \n    url,\n    vtId: encoded,\n    defanged: $('Extract URLs').first().json.defanged,\n    emailFrom: $('Extract URLs').first().json.emailFrom,\n    emailSubject: $('Extract URLs').first().json.emailSubject,\n    emailDate: $('Extract URLs').first().json.emailDate,\n  } \n}];"
+        "jsCode": "const enriched  = $('Merge Expanded URL').first().json;\nconst vtResponse = $input.first().json;\n\nconst url = enriched.urlToScan ?? enriched.url;\nconst encoded = Buffer.from(url)\n  .toString('base64')\n  .replace(/=/g, '')\n  .replace(/\\+/g, '-')\n  .replace(/\\//g, '_');\n\nreturn [{ json: { ...enriched, vtAnalysisId: vtResponse.data?.id, vtId: encoded } }];"
       },
       "name": "Build VT ID",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [-1520, 576],
+      "position": [-1120, 576],
       "id": "a423a104-a2b3-400c-8be0-9585d929d3fd"
     },
     {
@@ -88,83 +106,183 @@
         "url": "=https://www.virustotal.com/api/v3/urls/{{ $json.vtId }}",
         "sendHeaders": true,
         "headerParameters": {
-          "parameters": [
-            {
-              "name": "x-apikey",
-              "value": "YOUR_VT_API_KEY"
-            }
-          ]
+          "parameters": [{ "name": "x-apikey", "value": "YOUR_VT_API_KEY" }]
         },
         "options": {}
       },
       "name": "VT - Get Report",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4,
-      "position": [-1296, 576],
+      "position": [-880, 576],
       "id": "0a60f829-15da-4f79-8081-c6531d154400"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ── Risk Scoring Engine ────────────────────────────────────────────\n// Aggregates VT results, URL indicators, and header auth failures\n// into a single risk score (0–100) with a human-readable breakdown.\n\nconst enriched = $('Merge Expanded URL').first().json;\nconst vtData   = $input.first().json?.data?.attributes ?? {};\nconst stats    = vtData.last_analysis_stats ?? {};\n\nconst WEIGHTS = {\n  vtMalicious:        40,\n  spfFail:            15,\n  dkimFail:           15,\n  dmarcFail:          10,\n  replyToMismatch:    20,\n  displayNameSpoof:   25,\n  urlShortener:        5,\n  suspiciousTld:      15,\n  ipAddressUrl:       20,\n  excessiveSubdomain: 10,\n  longUrl:             5,\n  keywordHit:          5,\n  punycode:           25\n};\n\nconst RISK_LEVELS = [\n  { min: 81, max: 100, label: 'CRITICAL', color: '#dc3545' },\n  { min: 51, max:  80, label: 'HIGH',     color: '#fd7e14' },\n  { min: 21, max:  50, label: 'MEDIUM',   color: '#ffc107' },\n  { min:  0, max:  20, label: 'LOW',      color: '#28a745' }\n];\n\nlet score = 0;\nconst triggered = [];\nconst h = enriched.headerAuth ?? {};\n\n// VirusTotal result\nconst maliciousEngines = stats.malicious ?? 0;\nconst totalEngines     = Object.values(stats).reduce((a, b) => a + b, 0);\nif (maliciousEngines > 0) {\n  score += WEIGHTS.vtMalicious;\n  triggered.push(`Malicious URL: flagged by ${maliciousEngines}/${totalEngines} VT engines`);\n}\n\n// Header authentication\nif (!h.spfPass)   { score += WEIGHTS.spfFail;   triggered.push('SPF check failed or missing'); }\nif (!h.dkimPass)  { score += WEIGHTS.dkimFail;  triggered.push('DKIM signature failed or missing'); }\nif (!h.dmarcPass) { score += WEIGHTS.dmarcFail; triggered.push('DMARC policy failed or missing'); }\nif (h.replyToMismatch)     { score += WEIGHTS.replyToMismatch;  triggered.push('Reply-To domain differs from From domain'); }\nif (h.displayNameSpoofing) { score += WEIGHTS.displayNameSpoof; triggered.push('Display name brand spoofing detected'); }\n\n// URL indicators\nfor (const indicator of enriched.urlIndicators ?? []) {\n  const lower = indicator.toLowerCase();\n  if (lower.includes('ip address'))        { score += WEIGHTS.ipAddressUrl;       triggered.push(indicator); }\n  else if (lower.includes('url shortener')){ score += WEIGHTS.urlShortener;       triggered.push(indicator); }\n  else if (lower.includes('suspicious tld')){ score += WEIGHTS.suspiciousTld;     triggered.push(indicator); }\n  else if (lower.includes('subdomain'))    { score += WEIGHTS.excessiveSubdomain; triggered.push(indicator); }\n  else if (lower.includes('long'))         { score += WEIGHTS.longUrl;            triggered.push(indicator); }\n  else if (lower.includes('punycode'))     { score += WEIGHTS.punycode;           triggered.push(indicator); }\n  else if (lower.includes('keyword'))      { score += WEIGHTS.keywordHit;         triggered.push(indicator); }\n}\n\nscore = Math.min(score, 100);\nconst level = RISK_LEVELS.find(r => score >= r.min && score <= r.max) ?? { label: 'UNKNOWN', color: '#6c757d' };\n\nreturn [{\n  json: {\n    ...enriched,\n    vtStats: stats,\n    maliciousEngines,\n    totalEngines,\n    vtCategories: vtData.categories ?? {},\n    riskScore:    score,\n    riskLevel:    level.label,\n    riskColor:    level.color,\n    triggeredRules: [...new Set(triggered)]\n  }\n}];"
+      },
+      "name": "Calculate Risk Score",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-640, 576],
+      "id": "a1b2c3d4-0004-0004-0004-000000000004"
     },
     {
       "parameters": {
         "conditions": {
           "number": [
             {
-              "value1": "={{ $json.data.attributes.last_analysis_stats.malicious }}",
-              "operation": "larger",
-              "value2": 0
+              "value1": "={{ $json.riskScore }}",
+              "operation": "largerEqual",
+              "value2": 21
             }
           ]
         }
       },
-      "name": "If - Malicious?",
+      "name": "If - Score >= 21?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 1,
-      "position": [-1072, 576],
+      "position": [-400, 576],
       "id": "4fc844d5-2d41-4504-82c5-66eedcb5d643"
     },
     {
       "parameters": {
         "sendTo": "YOUR_ALERT_EMAIL@gmail.com",
-        "subject": "=🚨 Malicious Link Detected in Email from {{ $json.emailFrom }}",
-        "message": "=<h2 style='color:red'>⚠️ Malicious Link Detected</h2>\n<table border='1' cellpadding='8' cellspacing='0'>\n  <tr><td><b>Malicious URL</b></td><td><code>{{ $('Extract URLs').first().json.defanged }}</code></td></tr>\n  <tr><td><b>Email From</b></td><td>{{ $('Extract URLs').first().json.emailFrom }}</td></tr>\n  <tr><td><b>Email Subject</b></td><td>{{ $('Extract URLs').first().json.emailSubject }}</td></tr>\n  <tr><td><b>Email Date</b></td><td>{{ $('Extract URLs').first().json.emailDate }}</td></tr>\n  <tr><td><b>Engines Flagged</b></td><td>{{ $json.data.attributes.last_analysis_stats.malicious }} / {{ Object.values($json.data.attributes.last_analysis_stats).reduce((a,b)=>a+b,0) }}</td></tr>\n  <tr><td><b>Suspicion Reasons</b></td><td>{{ $('Extract URLs').first().json.suspicionReasons.join(', ') || 'None' }}</td></tr>\n</table>\n<br>\n<p><b>Do not click this link.</b> Delete the email immediately.</p>",
+        "subject": "=[{{ $json.riskLevel }}] Phishing Alert ({{ $json.riskScore }}/100): {{ $json.emailSubject }}",
+        "message": "=<div style=\"font-family:Arial,sans-serif;max-width:700px\">\n  <div style=\"background:{{ $json.riskColor }};color:white;padding:18px;border-radius:8px;text-align:center;margin-bottom:20px\">\n    <div style=\"font-size:11px;letter-spacing:2px;text-transform:uppercase\">Risk Level</div>\n    <div style=\"font-size:30px;font-weight:bold\">{{ $json.riskLevel }}</div>\n    <div style=\"font-size:16px\">Score: {{ $json.riskScore }} / 100</div>\n  </div>\n  <table border=\"1\" cellpadding=\"8\" cellspacing=\"0\" style=\"width:100%;border-collapse:collapse;font-size:13px\">\n    <tr style=\"background:#f5f5f5\"><td><b>From</b></td><td>{{ $json.emailFrom }}</td></tr>\n    <tr><td><b>Subject</b></td><td>{{ $json.emailSubject }}</td></tr>\n    <tr style=\"background:#f5f5f5\"><td><b>Date</b></td><td>{{ $json.emailDate }}</td></tr>\n    <tr><td><b>URL (defanged)</b></td><td><code>{{ $json.defanged }}</code></td></tr>\n    <tr style=\"background:#f5f5f5\"><td><b>VT Detections</b></td><td>{{ $json.maliciousEngines }} / {{ $json.totalEngines }} engines</td></tr>\n    <tr><td><b>SPF</b></td><td>{{ $json.headerAuth.spf }}</td></tr>\n    <tr style=\"background:#f5f5f5\"><td><b>DKIM</b></td><td>{{ $json.headerAuth.dkim }}</td></tr>\n    <tr><td><b>DMARC</b></td><td>{{ $json.headerAuth.dmarc }}</td></tr>\n    <tr style=\"background:#f5f5f5\"><td><b>Reply-To Mismatch</b></td><td>{{ $json.headerAuth.replyToMismatch ? '⚠ Yes' : 'No' }}</td></tr>\n    <tr><td><b>Display Name Spoof</b></td><td>{{ $json.headerAuth.displayNameSpoofing ? '⚠ Yes' : 'No' }}</td></tr>\n  </table>\n  <h3>Triggered Detection Rules</h3>\n  <ul>{{ $json.triggeredRules.map(r => `<li>${r}</li>`).join('') }}</ul>\n  <hr>\n  <p style=\"color:#cc0000\"><b>Do not click this link. Delete the email immediately.</b></p>\n</div>",
         "options": {}
       },
       "name": "Gmail - Send Alert",
       "type": "n8n-nodes-base.gmail",
       "typeVersion": 2,
-      "position": [-832, 576],
+      "position": [-160, 400],
       "id": "c9f7a7bb-911d-4c88-b78e-64d8bd710b36"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "YOUR_SLACK_OR_DISCORD_WEBHOOK_URL",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [{ "name": "Content-Type", "value": "application/json" }]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": "={\n  \"text\": \"*[{{ $json.riskLevel }}] Phishing Email Detected — Score: {{ $json.riskScore }}/100*\",\n  \"attachments\": [{\n    \"color\": \"{{ $json.riskColor.replace('#','') }}\",\n    \"fields\": [\n      { \"title\": \"From\",       \"value\": \"{{ $json.emailFrom }}\",  \"short\": true },\n      { \"title\": \"Subject\",   \"value\": \"{{ $json.emailSubject }}\",\"short\": true },\n      { \"title\": \"VT Score\",  \"value\": \"{{ $json.maliciousEngines }}/{{ $json.totalEngines }} engines\", \"short\": true },\n      { \"title\": \"URL\",       \"value\": \"{{ $json.defanged }}\",    \"short\": false },\n      { \"title\": \"Rules Hit\", \"value\": \"{{ $json.triggeredRules.join('\\\\n') }}\", \"short\": false }\n    ]\n  }]\n}",
+        "options": {}
+      },
+      "name": "Webhook Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [-160, 576],
+      "id": "a1b2c3d4-0005-0005-0005-000000000005"
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": "YOUR_GOOGLE_SHEET_ID",
+        "sheetName": "Scan Log",
+        "dataMode": "autoMapInputData",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Timestamp":      "={{ new Date().toISOString() }}",
+            "Risk Level":     "={{ $json.riskLevel }}",
+            "Risk Score":     "={{ $json.riskScore }}",
+            "From":           "={{ $json.emailFrom }}",
+            "Subject":        "={{ $json.emailSubject }}",
+            "URL (Defanged)": "={{ $json.defanged }}",
+            "VT Malicious":   "={{ $json.maliciousEngines }}",
+            "VT Total":       "={{ $json.totalEngines }}",
+            "SPF":            "={{ $json.headerAuth.spf }}",
+            "DKIM":           "={{ $json.headerAuth.dkim }}",
+            "DMARC":          "={{ $json.headerAuth.dmarc }}",
+            "Triggered Rules":"={{ $json.triggeredRules.join(' | ') }}"
+          }
+        }
+      },
+      "name": "Log to Google Sheets",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4,
+      "position": [-160, 752],
+      "id": "a1b2c3d4-0006-0006-0006-000000000006"
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": "YOUR_GOOGLE_SHEET_ID",
+        "sheetName": "Scan Log",
+        "dataMode": "autoMapInputData",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Timestamp":      "={{ new Date().toISOString() }}",
+            "Risk Level":     "=LOW",
+            "Risk Score":     "={{ $json.riskScore }}",
+            "From":           "={{ $json.emailFrom }}",
+            "Subject":        "={{ $json.emailSubject }}",
+            "URL (Defanged)": "={{ $json.defanged }}",
+            "VT Malicious":   "={{ $json.maliciousEngines }}",
+            "VT Total":       "={{ $json.totalEngines }}",
+            "SPF":            "={{ $json.headerAuth.spf }}",
+            "DKIM":           "={{ $json.headerAuth.dkim }}",
+            "DMARC":          "={{ $json.headerAuth.dmarc }}",
+            "Triggered Rules":"={{ $json.triggeredRules.join(' | ') }}"
+          }
+        }
+      },
+      "name": "Log Clean Email",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4,
+      "position": [-160, 928],
+      "id": "a1b2c3d4-0007-0007-0007-000000000007"
     }
   ],
   "pinData": {},
   "connections": {
     "Gmail Trigger": {
-      "main": [[{ "node": "Extract URLs", "type": "main", "index": 0 }]]
+      "main": [[{ "node": "Extract & Enrich URLs", "type": "main", "index": 0 }]]
     },
-    "Extract URLs": {
+    "Extract & Enrich URLs": {
+      "main": [[{ "node": "Prepare Expansion", "type": "main", "index": 0 }]]
+    },
+    "Prepare Expansion": {
+      "main": [[{ "node": "Expand Short URL", "type": "main", "index": 0 }]]
+    },
+    "Expand Short URL": {
+      "main": [[{ "node": "Merge Expanded URL", "type": "main", "index": 0 }]]
+    },
+    "Merge Expanded URL": {
       "main": [[{ "node": "VT - Submit URL", "type": "main", "index": 0 }]]
     },
     "VT - Submit URL": {
-      "main": [[{ "node": "Wait", "type": "main", "index": 0 }]]
+      "main": [[{ "node": "Wait 20s", "type": "main", "index": 0 }]]
     },
-    "Wait": {
+    "Wait 20s": {
       "main": [[{ "node": "Build VT ID", "type": "main", "index": 0 }]]
     },
     "Build VT ID": {
       "main": [[{ "node": "VT - Get Report", "type": "main", "index": 0 }]]
     },
     "VT - Get Report": {
-      "main": [[{ "node": "If - Malicious?", "type": "main", "index": 0 }]]
+      "main": [[{ "node": "Calculate Risk Score", "type": "main", "index": 0 }]]
     },
-    "If - Malicious?": {
+    "Calculate Risk Score": {
+      "main": [[{ "node": "If - Score >= 21?", "type": "main", "index": 0 }]]
+    },
+    "If - Score >= 21?": {
       "main": [
-        [{ "node": "Gmail - Send Alert", "type": "main", "index": 0 }],
-        []
+        [
+          { "node": "Gmail - Send Alert",   "type": "main", "index": 0 },
+          { "node": "Webhook Alert",        "type": "main", "index": 0 },
+          { "node": "Log to Google Sheets", "type": "main", "index": 0 }
+        ],
+        [
+          { "node": "Log Clean Email", "type": "main", "index": 0 }
+        ]
       ]
     }
   },
   "active": false,
-  "settings": {
-    "executionOrder": "v1"
-  },
-  "tags": []
+  "settings": { "executionOrder": "v1" },
+  "tags": ["security", "phishing", "email"]
 }

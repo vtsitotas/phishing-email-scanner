@@ -1,157 +1,233 @@
-# 🔍 Phishing Email Scanner — n8n Workflow
+# Phishing Email Scanner
 
-An automated phishing detection bot that monitors your Gmail inbox, scans every link using VirusTotal, and sends you an alert email if anything malicious is found. Runs 24/7 passively with no manual intervention needed.
+An automated phishing email detection system with two independent implementations:
 
----
-
-## How It Works
-
-```
-New email arrives in Gmail
-        ↓
-Extract all URLs from the email body
-        ↓
-Submit each URL to VirusTotal
-        ↓
-Wait 15 seconds for scan to complete
-        ↓
-Fetch the VirusTotal report
-        ↓
-If malicious → Send alert email to you
-If clean → Do nothing
-```
+- **Python tool** — IMAP-based scanner with VirusTotal integration, email header authentication checks (SPF/DKIM/DMARC), attachment analysis, a weighted risk scoring engine, HTML reports, and alert delivery via email or Slack/Discord webhook.
+- **n8n workflow** — No-code automation for Gmail with URL shortener expansion, header auth parsing, risk scoring, multi-channel alerts, and Google Sheets logging.
 
 ---
 
 ## Features
 
-- ✅ Scans every incoming email automatically every minute
-- ✅ Extracts all URLs from email body
-- ✅ Skips your own sent emails
-- ✅ Defangs malicious URLs in alerts (so you can't accidentally click them)
-- ✅ Shows how many VirusTotal engines flagged the link
-- ✅ Pre-flags suspicious keywords (login, verify, password, etc.)
-- ✅ Filters out known safe domains (Google, Gmail, etc.)
-- ✅ Clean HTML alert email with full context
+| Feature | Python | n8n |
+|---|:---:|:---:|
+| IMAP email monitoring | ✅ | — |
+| Gmail integration | — | ✅ |
+| URL extraction (plain text + HTML) | ✅ | ✅ |
+| URL shortener expansion | ✅ | ✅ |
+| VirusTotal URL scan | ✅ | ✅ |
+| Attachment hash lookup (VT) | ✅ | — |
+| SPF / DKIM / DMARC checks | ✅ | ✅ |
+| Display name spoofing detection | ✅ | ✅ |
+| Reply-To mismatch detection | ✅ | ✅ |
+| Weighted risk score (0–100) | ✅ | ✅ |
+| Risk levels: LOW / MEDIUM / HIGH / CRITICAL | ✅ | ✅ |
+| HTML scan report | ✅ | — |
+| Email alert | ✅ | ✅ |
+| Slack / Discord webhook | ✅ | ✅ |
+| SQLite scan history | ✅ | — |
+| Google Sheets logging | — | ✅ |
+| Docker support | ✅ | — |
 
 ---
 
-## Requirements
+## Architecture
 
-| Tool | Purpose | Free? |
+```
+Python Tool
+───────────────────────────────────────────────────────────────
+Email (IMAP)
+  └─► email_monitor.py       Poll inbox, parse headers/body/attachments
+        ├─► url_analyzer.py       Extract URLs, expand shorteners, VT lookup
+        ├─► header_checker.py     SPF / DKIM / DMARC / spoofing checks
+        └─► attachment_scanner.py Hash files, VirusTotal file reputation
+              └─► scoring_engine.py   Weighted risk score (0–100)
+                    └─► reporter.py       HTML report + email/webhook alerts
+                          └─► db/threats.db  SQLite scan history
+
+n8n Workflow
+───────────────────────────────────────────────────────────────
+Gmail Trigger → Extract & Enrich URLs → Expand Short URL
+  → Merge Expanded URL → VT Submit → Wait 20s → Build VT ID
+  → VT Get Report → Calculate Risk Score → If Score >= 21?
+      ├─ TRUE  → Gmail Alert + Webhook Alert + Google Sheets (threats)
+      └─ FALSE → Google Sheets (clean log)
+```
+
+---
+
+## Python Tool
+
+### Requirements
+
+- Python 3.9+
+- Gmail account with [IMAP enabled](https://support.google.com/mail/answer/7126229)
+- [Gmail App Password](https://myaccount.google.com/apppasswords) (not your main account password)
+- Free [VirusTotal API key](https://www.virustotal.com/gui/join-us)
+
+### Installation
+
+```bash
+git clone https://github.com/vtsitotas/phishing-email-scanner.git
+cd phishing-email-scanner
+
+pip install -r requirements.txt
+
+cp config.yaml.example config.yaml
+# Edit config.yaml with your credentials
+```
+
+### Configuration
+
+```yaml
+email:
+  imap_host: imap.gmail.com
+  username: your_email@gmail.com
+  password: your_app_password        # Gmail App Password
+
+virustotal:
+  api_key: YOUR_VT_API_KEY
+
+alerts:
+  min_score: 20                      # Minimum score to trigger alerts/reports
+  email:
+    enabled: true
+    smtp_host: smtp.gmail.com
+    sender: your_email@gmail.com
+    password: your_app_password
+    recipient: alerts@yourdomain.com
+  webhook:
+    enabled: false
+    url: https://hooks.slack.com/services/...   # or Discord webhook URL
+```
+
+> `config.yaml` is in `.gitignore` — never commit it.
+
+### Usage
+
+```bash
+# Monitor inbox continuously (Ctrl+C to stop)
+python main.py
+
+# Scan all current unread emails once and exit
+python main.py --once
+
+# Use a different config file
+python main.py --config /path/to/my.yaml
+
+# Override alert score threshold
+python main.py --min-score 30
+```
+
+### Docker
+
+```bash
+cp config.yaml.example config.yaml
+# Edit config.yaml
+
+docker compose up -d       # Run as background service
+docker compose logs -f     # Follow logs
+```
+
+### Output
+
+Each email that meets the score threshold generates:
+- Terminal + `scanner.log` log line
+- HTML report in `reports/scan_YYYYMMDD_HHMMSS.html`
+- Email alert and/or Slack/Discord notification
+- A row in `db/threats.db` (SQLite — all emails are logged regardless of score)
+
+---
+
+## n8n Workflow
+
+### Requirements
+
+- [n8n](https://n8n.io/) (self-hosted or cloud)
+- Gmail OAuth2 credentials configured in n8n
+- VirusTotal API key
+- (Optional) Google Sheets OAuth2 for logging
+
+### Setup
+
+1. In n8n go to **Workflows → Import** and upload `Phishing_Email_Scanner.json`
+2. Replace all placeholders in the workflow:
+
+| Placeholder | Node | Replace with |
 |---|---|---|
-| [n8n](https://n8n.io) | Workflow automation host | ✅ Self-hosted or cloud trial |
-| [VirusTotal API](https://virustotal.com) | URL scanning | ✅ Free tier (4 req/min) |
-| Gmail Account | Inbox to monitor + send alerts | ✅ Free |
-| Google Cloud Project | OAuth2 for Gmail access | ✅ Free |
+| `YOUR_VT_API_KEY` | VT – Submit URL | Your VirusTotal API key |
+| `YOUR_VT_API_KEY` | VT – Get Report | Same key |
+| `YOUR_ALERT_EMAIL@gmail.com` | Gmail – Send Alert | Your email address |
+| `YOUR_SLACK_OR_DISCORD_WEBHOOK_URL` | Webhook Alert | Your webhook URL (or disable) |
+| `YOUR_GOOGLE_SHEET_ID` | Log to Google Sheets | Your Sheet ID (or remove node) |
+
+3. Connect Gmail and (optionally) Google Sheets credentials
+4. Click **Activate**
+
+### What changed vs the original
+
+| Before | After |
+|---|---|
+| 7 nodes | 14 nodes |
+| Google/Gmail safe domains only | 20+ safe domains |
+| Basic keyword detection (10 keywords) | 20 keywords + TLD/IP/subdomain/punycode checks |
+| No header authentication | SPF/DKIM/DMARC parsing + spoofing detection |
+| No URL expansion | URL shortener expansion via HTTP redirect |
+| `malicious > 0` binary trigger | Weighted risk score (0–100), alert if score ≥ 21 |
+| Email alert only | Email + Slack/Discord webhook |
+| No logging | Google Sheets log (all emails) |
 
 ---
 
-## Setup Instructions
+## Risk Scoring
 
-### Step 1 — Get a VirusTotal API Key
+Both implementations use the same weighted scoring model:
 
-1. Go to [virustotal.com](https://virustotal.com) and create a free account
-2. Click your profile icon → **API Key**
-3. Copy your key
+| Signal | Score |
+|---|---|
+| VirusTotal malicious attachment | +50 |
+| VirusTotal malicious URL | +40 |
+| Dangerous file attachment (.exe, .ps1, etc.) | +30 |
+| Display name brand spoofing | +25 |
+| Punycode / IDN homograph domain | +25 |
+| Reply-To domain mismatch | +20 |
+| IP address used as URL host | +20 |
+| SPF check failed | +15 |
+| DKIM signature failed | +15 |
+| Suspicious TLD (.tk, .ml, .xyz, etc.) | +15 |
+| From / Return-Path mismatch | +15 |
+| Suspicious file attachment (.zip, .doc, etc.) | +10 |
+| Excessive subdomains in URL | +10 |
+| DMARC policy failed | +10 |
+| URL shortener detected | +5 |
+| Phishing keyword in URL | +5 per keyword |
+| Unusually long URL | +5 |
 
----
+Score is capped at 100.
 
-### Step 2 — Set Up Gmail OAuth2 in Google Cloud
-
-1. Go to [console.cloud.google.com](https://console.cloud.google.com)
-2. Create a new project (e.g. `n8n Phishing Bot`)
-3. Go to **APIs & Services → Library** → search `Gmail API` → **Enable**
-4. Go to **APIs & Services → OAuth Consent Screen**
-   - Choose **External** → fill in app name and your email → Save
-   - Scroll to **Test Users** → add your Gmail address
-5. Go to **APIs & Services → Credentials → + Create Credentials → OAuth Client ID**
-   - Application type: **Web application**
-   - Authorized redirect URI: `http://localhost:5678/rest/oauth2-credential/callback`
-   - Authorized JavaScript origin: `http://localhost:5678`
-   - Click **Create** → copy the **Client ID** and **Client Secret**
-
----
-
-### Step 3 — Import the Workflow into n8n
-
-1. Open n8n (`http://localhost:5678`)
-2. Click **+** to create a new workflow
-3. Click the **⋮ menu** (top right) → **Import from JSON**
-4. Paste the contents of `Phishing_Email_Scanner.json`
-5. Click **Save**
-
----
-
-### Step 4 — Connect Gmail Credential
-
-1. Go to **Settings → Credentials → Add Credential → Gmail OAuth2**
-2. Paste your **Client ID** and **Client Secret** from Step 2
-3. Click **Save** then **Connect** → sign in with your Google account
-4. Back in the workflow, open the **Gmail Trigger** node → select your credential
-5. Do the same for the **Gmail – Send Alert** node
-
----
-
-### Step 5 — Add Your VirusTotal API Key
-
-1. Open the **VT – Submit URL** node → find the `x-apikey` header → paste your key
-2. Do the same for the **VT – Get Report** node
-
----
-
-### Step 6 — Set Your Alert Email
-
-1. Open the **Gmail – Send Alert** node
-2. Change `YOUR_ALERT_EMAIL@gmail.com` to the email you want alerts sent to
-
----
-
-### Step 7 — Activate
-
-Toggle the workflow to **Active** (top right switch). The bot is now running passively and will scan every new email automatically.
+| Range | Level |
+|---|---|
+| 81–100 | CRITICAL |
+| 51–80 | HIGH |
+| 21–50 | MEDIUM |
+| 0–20 | LOW |
 
 ---
 
 ## Testing
 
-Send yourself a test email from a **different** email account containing this URL in the body:
+Send yourself a test email from a **different** account with a known malicious URL in the body. The scanner will extract, score, and report on it within one polling cycle.
 
-```
-http://malware.wicar.org/data/eicar.com
-```
-
-Within 60 seconds you should receive an alert email like this:
-
-> ⚠️ **Malicious Link Detected**
-> | Field | Value |
-> |---|---|
-> | Malicious URL | `hxxp://malware[.]wicar[.]org/data/eicar.com` |
-> | Email From | sender@example.com |
-> | Engines Flagged | 16 / 94 |
+> Never test with real phishing emails outside a controlled lab environment.
 
 ---
 
-## Important Notes
+## Legal Notice
 
-- **Keep n8n running** — if you're self-hosting, the bot only works while n8n is running. Consider [n8n Cloud](https://app.n8n.cloud) for 24/7 uptime without keeping your PC on
-- **VirusTotal free tier** allows 4 requests per minute — fine for personal email volume
-- **Send test emails from a different account** — the bot skips emails with the SENT label so self-sent tests won't trigger it
-- **Never commit your API keys** — the JSON in this repo uses placeholders for all secrets
-
----
-
-## Placeholders to Replace After Importing
-
-| Placeholder | Where | What to put |
-|---|---|---|
-| `YOUR_VT_API_KEY` | VT – Submit URL node | Your VirusTotal API key |
-| `YOUR_VT_API_KEY` | VT – Get Report node | Same VirusTotal API key |
-| `YOUR_ALERT_EMAIL@gmail.com` | Gmail – Send Alert node | Your email address |
-| Gmail credential | Gmail Trigger + Send Alert nodes | Connect via OAuth2 |
+This tool is for **authorized defensive use only** — monitoring your own inbox or systems you have explicit written permission to monitor. Do not use against inboxes or infrastructure you do not own.
 
 ---
 
 ## License
 
-MIT — free to use, modify, and share.
+MIT

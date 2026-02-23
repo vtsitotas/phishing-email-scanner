@@ -1,0 +1,16 @@
+version: "3.9"
+
+services:
+  scanner:
+    build: .
+    restart: unless-stopped
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+      - scanner_db:/app/db
+      - scanner_reports:/app/reports
+      - scanner_logs:/app/scanner.log
+
+volumes:
+  scanner_db:
+  scanner_reports:
+  scanner_logs:

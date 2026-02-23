@@ -1,0 +1,10 @@
+config.yaml
+db/
+reports/
+scanner.log
+__pycache__/
+*.py[cod]
+*.egg-info/
+.env
+.venv/
+venv/
